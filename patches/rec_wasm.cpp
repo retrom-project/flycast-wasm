@@ -218,7 +218,7 @@
 
 // ISOLATION TEST toggle (2026-06-11): when 1, c_dispatch_loop (mode 6) executes
 // each block via wasm_execute_block(pc) [_wasmBlockCache, by exact PC — same as
-// the clean mode-8 hybrid] instead of call_indirect via jit_dispatch_table[key].
+// the clean mode-8 hybrid] instead of call_indirect via jit_dispatch[key].table_idx.
 // Decisive test of whether the table_idx/call_indirect HIT path is the boot-loop
 // bug. Set to 0 for normal production (call_indirect, faster).
 #define FLY_DISPATCH_VIA_CACHE 0
@@ -539,13 +539,35 @@ static inline void fly_ram_written(u32 addr, u32 len) {
 			(*g_rwatch_cell[i])++;
 }
 
-static u32 jit_dispatch_table[JIT_TABLE_SIZE];  // PC hash → table index (0 = miss)
-static u32 jit_dispatch_pc[JIT_TABLE_SIZE];    // PC hash → actual PC (collision guard)
-static u32 jit_dispatch_hash[JIT_TABLE_SIZE];  // PC hash → SMC fingerprint (full block hash for RAM, first op for others)
-static u16 jit_dispatch_sz[JIT_TABLE_SIZE];    // PC hash → block size in u16 halfwords (0 = skip SMC check)
-static u32 jit_dispatch_pgen[JIT_TABLE_SIZE];  // PC hash → page-generation sum at last SMC verify
-static u8  jit_dispatch_tick[JIT_TABLE_SIZE];  // PC hash → forced-hash insurance counter
-static u16 jit_dispatch_arg[JIT_TABLE_SIZE];   // region entry index (dense) for slots primed to a region module; 0 otherwise
+// Multi-page RAM-write notification for HLE BIOS (reios / gdrom_hle) and
+// other direct GetMemPtr() code loaders that bypass WriteMemBlock_nommu_*.
+extern "C" void fly_notify_ram_written(u32 dst, u32 size) {
+	u32 phys = dst & 0x1FFFFFFF;
+	if ((phys >> 26) != 3 || size == 0) return;
+	u32 page_mask = RAM_MASK >> 12;
+	u32 p0 = (phys & RAM_MASK) >> 12;
+	u32 p1 = ((phys + size - 1) & RAM_MASK) >> 12;
+	for (u32 p = p0; ; p = (p + 1) & page_mask) {
+		g_fly_page_gen[p]++;
+		for (u32 i = 0; i < g_rwatch_n; i++)
+			if (p >= g_rwatch_lo[i] && p <= g_rwatch_hi[i])
+				(*g_rwatch_cell[i])++;
+		if (p == p1) break;
+	}
+}
+
+// Packed 16-byte hot dispatch slot: table_idx, pc, pgen, sz, arg share ONE
+// cache line instead of 5 scattered 2-4MB parallel arrays.
+struct alignas(16) JitDispatchSlot {
+	u32 table_idx;  // PC hash → table index (0 = miss)
+	u32 pc;         // PC hash → actual PC (collision guard)
+	u32 pgen;       // PC hash → page-generation sum at last SMC verify
+	u16 sz;         // PC hash → block size in u16 halfwords (0 = skip SMC check)
+	u16 arg;        // region entry index (dense) for slots primed to a region module; 0 otherwise
+};
+static JitDispatchSlot jit_dispatch[JIT_TABLE_SIZE];
+static u32 jit_dispatch_hash[JIT_TABLE_SIZE];  // cold: SMC fingerprint (only read on pgen change)
+static u8  jit_dispatch_tick[JIT_TABLE_SIZE];  // cold: forced-hash insurance counter
 extern u32 g_region_entry_idx;                 // defined with the region emitter
 
 // Per-PC SMC fingerprint (parallels blockByVaddr). The slot-keyed arrays above
@@ -594,28 +616,28 @@ static inline u32 hashRamBlock(u32 vaddr, u32 n_u16) {
 static inline void primeDispatchEntry(u32 vaddr, u32 sh4_code_size, u32 table_idx,
                                       u32 entry_arg = 0) {
 	u32 key = (vaddr >> 1) & JIT_TABLE_MASK;
-	jit_dispatch_table[key] = table_idx;
-	jit_dispatch_pc[key] = vaddr;
-	jit_dispatch_arg[key] = (u16)entry_arg;
+	jit_dispatch[key].table_idx = table_idx;
+	jit_dispatch[key].pc = vaddr;
+	jit_dispatch[key].arg = (u16)entry_arg;
 	u32 phys = vaddr & 0x1FFFFFFF;
 	if ((phys >> 26) == 3) {
 		u32 nw = sh4_code_size / 2;
 		if (nw == 0) nw = 1;            // minimum: hash the opcode at PC
-		if (nw > 0xFFFF) nw = 0xFFFF;   // clamp to u16
+		if (nw > 0x7FFF) nw = 0x7FFF;   // clamp to 15-bit count (bit 15 = spans two 4KB pages)
 		u32 h = hashRamBlock(vaddr, nw);
 		jit_dispatch_hash[key] = h;
-		jit_dispatch_sz[key] = (u16)nw;
 		{
 			u32 p0 = (phys & RAM_MASK) >> 12;
 			u32 p1 = ((phys + nw * 2 - 1) & RAM_MASK) >> 12;
-			jit_dispatch_pgen[key] = g_fly_page_gen[p0] + (p1 != p0 ? g_fly_page_gen[p1] : 0);
+			jit_dispatch[key].sz = (u16)(nw | (p1 != p0 ? 0x8000u : 0u));
+			jit_dispatch[key].pgen = g_fly_page_gen[p0] + (p1 != p0 ? g_fly_page_gen[p1] : 0);
 			jit_dispatch_tick[key] = 0;
 		}
 		// Per-PC copy (collision-proof) for the miss-path SMC check.
 		g_block_smc[vaddr] = { h, (u16)nw };
 	} else {
 		jit_dispatch_hash[key] = 0;
-		jit_dispatch_sz[key] = 0;       // 0 = skip SMC check
+		jit_dispatch[key].sz = 0;       // 0 = skip SMC check
 	}
 }
 
@@ -1509,6 +1531,7 @@ void EMSCRIPTEN_KEEPALIVE wasm_exec_shil_fb(u32 block_vaddr, u32 op_index) {
 				g_shil_writes.push_back(e);
 			}
 			// (validator logs writes at the WriteMem* wrapper, uniformly)
+			fly_ram_written(addr, op.size);
 			if (op.size == 8) {
 				u32 soff = op.rs2.reg_offset();
 				WriteMem32(addr, *(u32*)((u8*)&ctx + soff));
@@ -3081,9 +3104,9 @@ static void fly_chain_invalidate(u32 pc)
 		// If the head's dispatch slot points at this chain module, clear it —
 		// the next dispatch re-primes to the single-block via the cached idx.
 		u32 k = (head >> 1) & JIT_TABLE_MASK;
-		if (jit_dispatch_pc[k] == head && jit_dispatch_table[k] == cit->second.table_idx) {
-			jit_dispatch_table[k] = 0; jit_dispatch_pc[k] = 0;
-			jit_dispatch_hash[k] = 0; jit_dispatch_sz[k] = 0;
+		if (jit_dispatch[k].pc == head && jit_dispatch[k].table_idx == cit->second.table_idx) {
+			jit_dispatch[k].table_idx = 0; jit_dispatch[k].pc = 0;
+			jit_dispatch_hash[k] = 0; jit_dispatch[k].sz = 0;
 		}
 		wasm_remove_chain(head);
 		free(cit->second.guard_cells);
@@ -3106,10 +3129,10 @@ static void fly_region_invalidate(u32 ridx)
 		return;   // already tombstoned
 	for (const ChainMemberFp& m : r.members) {
 		u32 k = (m.pc >> 1) & JIT_TABLE_MASK;
-		if (jit_dispatch_pc[k] == m.pc && jit_dispatch_table[k] == r.table_idx) {
-			jit_dispatch_table[k] = 0; jit_dispatch_pc[k] = 0;
-			jit_dispatch_hash[k] = 0; jit_dispatch_sz[k] = 0;
-			jit_dispatch_arg[k] = 0;
+		if (jit_dispatch[k].pc == m.pc && jit_dispatch[k].table_idx == r.table_idx) {
+			jit_dispatch[k].table_idx = 0; jit_dispatch[k].pc = 0;
+			jit_dispatch_hash[k] = 0; jit_dispatch[k].sz = 0;
+			jit_dispatch[k].arg = 0;
 		}
 		g_region_member_of.erase(m.pc);
 	}
@@ -4171,9 +4194,9 @@ static void inline_handle_miss(u32 miss_pc, u32 ctx_ptr, u32 ram_ptr) {
 					#endif
 					g_block_smc.erase(miss_pc);
 					u32 k = (miss_pc >> 1) & JIT_TABLE_MASK;
-					if (jit_dispatch_pc[k] == miss_pc) {
-						jit_dispatch_table[k] = 0; jit_dispatch_pc[k] = 0;
-						jit_dispatch_hash[k] = 0; jit_dispatch_sz[k] = 0;
+					if (jit_dispatch[k].pc == miss_pc) {
+						jit_dispatch[k].table_idx = 0; jit_dispatch[k].pc = 0;
+						jit_dispatch_hash[k] = 0; jit_dispatch[k].sz = 0;
 					}
 				}
 			}
@@ -4244,7 +4267,7 @@ static void inline_handle_miss(u32 miss_pc, u32 ctx_ptr, u32 ram_ptr) {
 }
 #endif  // FLY_INLINE_DISPATCH
 
-static int c_dispatch_loop(u32 ctx_ptr, u32 ram_base) {
+extern "C" __attribute__((noinline)) int c_dispatch_loop(u32 ctx_ptr, u32 ram_base) {
 	typedef void (*block_fn_t)(u32, u32);
 	Sh4Context& ctx = Sh4cntx;
 	int blocks_run = 0;
@@ -4297,9 +4320,9 @@ static int c_dispatch_loop(u32 ctx_ptr, u32 ram_base) {
 		}
 #endif
 		u32 key = (pc >> 1) & JIT_TABLE_MASK;
-		u32 table_idx = jit_dispatch_table[key];
+		u32 table_idx = jit_dispatch[key].table_idx;
 
-		if (table_idx == 0 || jit_dispatch_pc[key] != pc) {
+		if (table_idx == 0 || jit_dispatch[key].pc != pc) {
 #if FLY_INLINE_DISPATCH
 			// Variant A: handle the miss right here — no mainloop round-trip.
 			inline_handle_miss(pc, ctx_ptr, ram_base);
@@ -4318,7 +4341,7 @@ static int c_dispatch_loop(u32 ctx_ptr, u32 ram_base) {
 		// (area 3: 0x0C/0x8C/0xAC) — ROM/BIOS blocks have sz=0 → skip.
 		{
 			u32 phys = pc & 0x1FFFFFFF;
-			u16 sz = jit_dispatch_sz[key];
+			u16 sz = jit_dispatch[key].sz & 0x7FFF;
 			if ((phys >> 26) == 3 && sz > 0) {
 				// Page-generation gate: hash only if a covered page changed
 				// since last verify, or on the 1/64 insurance tick.
@@ -4340,9 +4363,9 @@ static int c_dispatch_loop(u32 ctx_ptr, u32 ram_base) {
 				// Tick retired: gen coverage is complete (see flag comment).
 				const bool fly_forced = false;
 #endif
-				if (pgen == jit_dispatch_pgen[key] && !fly_forced)
+				if (pgen == jit_dispatch[key].pgen && !fly_forced)
 					goto fly_smc_ok;
-				jit_dispatch_pgen[key] = pgen;
+				jit_dispatch[key].pgen = pgen;
 				{
 #ifndef JIT_PROD_BUILD
 				{ extern u32 g_fly_hash_words; g_fly_hash_words += sz; }
@@ -4360,10 +4383,10 @@ static int c_dispatch_loop(u32 ctx_ptr, u32 ram_base) {
 							pc, jit_dispatch_hash[key], currentHash, sz);
 					}
 #endif
-					jit_dispatch_table[key] = 0;
-					jit_dispatch_pc[key] = 0;
+					jit_dispatch[key].table_idx = 0;
+					jit_dispatch[key].pc = 0;
 					jit_dispatch_hash[key] = 0;
-					jit_dispatch_sz[key] = 0;
+					jit_dispatch[key].sz = 0;
 					auto blk_it = blockByVaddr.find(pc);
 					if (blk_it != blockByVaddr.end())
 						blockByVaddr.erase(blk_it);
@@ -4389,7 +4412,7 @@ static int c_dispatch_loop(u32 ctx_ptr, u32 ram_base) {
 
 		// Region entry plumbing: the region module reads its entry block's
 		// dense index from this cell (0 for non-region slots — harmless).
-		g_region_entry_idx = jit_dispatch_arg[key];
+		g_region_entry_idx = jit_dispatch[key].arg;
 		// Cast table index to function pointer — Emscripten compiles
 		// this to call_indirect, staying entirely within WASM.
 		block_fn_t fn = (block_fn_t)(uintptr_t)table_idx;
@@ -4440,7 +4463,7 @@ static int c_dispatch_loop(u32 ctx_ptr, u32 ram_base) {
 #if FLY_DISPATCH_VIA_CACHE
 		// ISOLATION TEST (2026-06-11): execute the block via _wasmBlockCache[pc]
 		// (by exact PC, same as the clean mode-8 hybrid) instead of call_indirect
-		// through jit_dispatch_table[key]. If Skies boots with this but not with
+		// through jit_dispatch[key].table_idx. If Skies boots with this but not with
 		// fn() below, the table_idx/call_indirect HIT path is the bug.
 		(void)fn;
 		wasm_execute_block(pc, ctx_ptr, ram_base);
@@ -4644,6 +4667,170 @@ static int c_dispatch_loop(u32 ctx_ptr, u32 ram_base) {
 	return blocks_run;
 }
 
+struct FastTimesliceStats {
+	u32 blocks;
+	u32 timeslices;
+	u32 exit_ts;
+	u32 exit_int;
+	u32 zero_blocks;
+};
+static FastTimesliceStats g_fast_ts_stats;
+static u32 g_dispatch_timeslices = 0;
+
+// Cold SMC rehash/eviction path kept out-of-line and exported so Binaryen
+// does not inline it into c_dispatch_until_sched (keeping the hot dispatch
+// loop compact with minimal WASM locals for V8 TurboFan register allocation).
+extern "C" __attribute__((noinline)) int c_dispatch_smc_slow(u32 key, u32 pc, u16 sz, u32 pgen) {
+	jit_dispatch[key].pgen = pgen;
+	u32 currentHash = hashRamBlock(pc, sz);
+	if (currentHash == jit_dispatch_hash[key])
+		return 1;
+	jit_dispatch[key].table_idx = 0;
+	jit_dispatch[key].pc = 0;
+	jit_dispatch_hash[key] = 0;
+	jit_dispatch[key].sz = 0;
+	auto blk_it = blockByVaddr.find(pc);
+	if (blk_it != blockByVaddr.end())
+		blockByVaddr.erase(blk_it);
+	wasm_remove_block(pc);
+#if FLY_CHAINS_ANY
+	fly_chain_invalidate(pc);
+#endif
+	return 0;
+}
+
+// Production hot dispatcher: single-cache-line packed slot lookup,
+// fast single-page SMC check (bit 15 marks rare cross-page blocks),
+// out-of-line cold SMC verification, inline interrupt delivery, and
+// multi-timeslice batching until sh4_sched_next < 0.
+extern "C" __attribute__((noinline)) int c_dispatch_until_sched(u32 ctx_ptr, u32 ram_base) {
+	typedef void (*block_fn_t)(u32, u32);
+	Sh4Context& ctx = Sh4cntx;
+	const u32 ram_mask = RAM_MASK;
+	const u32* const page_gen = g_fly_page_gen;
+	int blocks_run = 0;
+	u32 ts_run = 0;
+
+	for (;;) {
+		while (ctx.cycle_counter > 0) {
+			u32 pc = ctx.pc;
+			u32 key = (pc >> 1) & JIT_TABLE_MASK;
+			const JitDispatchSlot& slot = jit_dispatch[key];
+			u32 table_idx = slot.table_idx;
+			if (__builtin_expect(table_idx == 0 || slot.pc != pc, 0)) {
+				g_dispatch_result = 1;
+				g_dispatch_miss_pc = pc;
+				g_dispatch_timeslices = ts_run;
+				return blocks_run;
+			}
+			u16 sz_flags = slot.sz;
+			if (sz_flags != 0) {
+				u32 phys = pc & ram_mask;
+				u32 pgen = page_gen[phys >> 12];
+				if (__builtin_expect((sz_flags & 0x8000u) != 0, 0)) {
+					u32 pg1 = ((phys + ((u32)(sz_flags & 0x7FFFu) << 1) - 1) & ram_mask) >> 12;
+					pgen += page_gen[pg1];
+				}
+				if (__builtin_expect(pgen != slot.pgen, 0)) {
+					if (!c_dispatch_smc_slow(key, pc, (u16)(sz_flags & 0x7FFFu), pgen)) {
+						g_dispatch_result = 1;
+						g_dispatch_miss_pc = pc;
+						g_dispatch_timeslices = ts_run;
+						return blocks_run;
+					}
+				}
+			}
+#if FLY_REGIONS_LIVE
+			g_region_entry_idx = slot.arg;
+#endif
+			block_fn_t fn = (block_fn_t)(uintptr_t)table_idx;
+			fn(ctx_ptr, ram_base);
+			blocks_run++;
+			if (__builtin_expect(g_ifb_exception_pending, 0)) {
+				Do_Exception(g_ifb_exception_epc, g_ifb_exception_expEvn);
+				g_ifb_exception_pending = false;
+			}
+			if (__builtin_expect(ctx.interrupt_pend != 0, 0)) {
+				UpdateINTC();
+			}
+		}
+		ctx.cycle_counter += SH4_TIMESLICE;
+		ts_run++;
+		ctx.sh4_sched_next -= SH4_TIMESLICE;
+		if (ctx.sh4_sched_next < 0) {
+			g_dispatch_result = 0;
+			g_dispatch_timeslices = ts_run;
+			return blocks_run;
+		}
+		if (__builtin_expect(ctx.interrupt_pend != 0, 0)) {
+			UpdateINTC();
+		}
+		if (__builtin_expect(!ctx.CpuRunning, 0)) {
+			g_dispatch_result = 0;
+			g_dispatch_timeslices = ts_run;
+			return blocks_run;
+		}
+	}
+}
+
+// Hot timeslice loop extracted out of WasmDynarec::mainloop's try{} block.
+// Under Emscripten JS exceptions (-fexceptions -s DISABLE_EXCEPTION_CATCHING=0),
+// calling c_dispatch_loop() and UpdateSystem_INTC() inside try{} turns every
+// timeslice (~446k/s) into two WASM->JS->WASM invoke_* crossings.
+// Keeping this loop in a noinline, exported function without C++ destructors
+// reduces invoke crossings to once per frame (or per miss/exception), while
+// C++ exceptions and WASM traps still unwind cleanly to mainloop's catch blocks
+// and Asyncify still unwinds cleanly through sh4_sched_tick.
+extern "C" __attribute__((noinline)) int c_run_fast_timeslices(u32 ctx_ptr, u32 ram_ptr) {
+	Sh4Context* sh4ctx = &Sh4cntx;
+	u32 blocks = 0;
+	u32 ts = 0;
+	u32 exit_ts = 0;
+	u32 zero_blk = 0;
+
+	while (sh4ctx->CpuRunning) {
+		if (sh4ctx->cycle_counter > 0) {
+			int nblocks = c_dispatch_until_sched(ctx_ptr, ram_ptr);
+			blocks += (u32)nblocks;
+			ts += g_dispatch_timeslices;
+			exit_ts += g_dispatch_timeslices;
+			if (nblocks == 0) zero_blk++;
+			if (g_dispatch_result == 1) {
+				g_fast_ts_stats.blocks += blocks;
+				g_fast_ts_stats.timeslices += ts;
+				g_fast_ts_stats.exit_ts += exit_ts;
+				g_fast_ts_stats.zero_blocks += zero_blk;
+				g_wasm_block_count += blocks;
+				return 1;  // miss or collision — mainloop handles it
+			}
+			if (sh4ctx->sh4_sched_next < 0) {
+				sh4_sched_tick(SH4_TIMESLICE);
+			}
+			if (sh4ctx->interrupt_pend) {
+				UpdateINTC();
+			}
+		} else {
+			sh4ctx->cycle_counter += SH4_TIMESLICE;
+			ts++;
+			exit_ts++;
+			sh4ctx->sh4_sched_next -= SH4_TIMESLICE;
+			if (sh4ctx->sh4_sched_next < 0) {
+				sh4_sched_tick(SH4_TIMESLICE);
+			}
+			if (sh4ctx->interrupt_pend) {
+				UpdateINTC();
+			}
+		}
+	}
+
+	g_fast_ts_stats.blocks += blocks;
+	g_fast_ts_stats.timeslices += ts;
+	g_fast_ts_stats.exit_ts += exit_ts;
+	g_fast_ts_stats.zero_blocks += zero_blk;
+	g_wasm_block_count += blocks;
+	return 0;  // frame complete
+}
+
 // ============================================================
 // CLEAN dispatch loop — live A/B toggle (2026-06-11)
 // ============================================================
@@ -4676,14 +4863,14 @@ static int clean_dispatch_loop(u32 ctx_ptr, u32 ram_base) {
 		bool vb_have;
 		{
 			u32 key = (pc >> 1) & JIT_TABLE_MASK;
-			vb_have = (jit_dispatch_table[key] != 0 && jit_dispatch_pc[key] == pc);
+			vb_have = (jit_dispatch[key].table_idx != 0 && jit_dispatch[key].pc == pc);
 			if (vb_have) {
 				u32 phys = pc & 0x1FFFFFFF;
-				u16 sz = jit_dispatch_sz[key];
+				u16 sz = jit_dispatch[key].sz & 0x7FFF;
 				if ((phys >> 26) == 3 && sz > 0) {
 					if (hashRamBlock(pc, sz) != jit_dispatch_hash[key]) {
-						jit_dispatch_table[key] = 0; jit_dispatch_pc[key] = 0;
-						jit_dispatch_hash[key] = 0; jit_dispatch_sz[key] = 0;
+						jit_dispatch[key].table_idx = 0; jit_dispatch[key].pc = 0;
+						jit_dispatch_hash[key] = 0; jit_dispatch[key].sz = 0;
 						auto be = blockByVaddr.find(pc);
 						if (be != blockByVaddr.end()) blockByVaddr.erase(be);
 						wasm_remove_block(pc);
@@ -4697,7 +4884,7 @@ static int clean_dispatch_loop(u32 ctx_ptr, u32 ram_base) {
 			}
 			if (!vb_have) {
 				rdv_FailedToFindBlock(pc);   // compiles + primes the slot
-				vb_have = (jit_dispatch_table[key] != 0 && jit_dispatch_pc[key] == pc);
+				vb_have = (jit_dispatch[key].table_idx != 0 && jit_dispatch[key].pc == pc);
 			}
 		}
 		if (!vb_have) {
@@ -4718,9 +4905,9 @@ static int clean_dispatch_loop(u32 ctx_ptr, u32 ram_base) {
 						#endif
 						g_block_smc.erase(pc);
 						u32 k = (pc >> 1) & JIT_TABLE_MASK;
-						if (jit_dispatch_pc[k] == pc) {
-							jit_dispatch_table[k] = 0; jit_dispatch_pc[k] = 0;
-							jit_dispatch_hash[k] = 0; jit_dispatch_sz[k] = 0;
+						if (jit_dispatch[k].pc == pc) {
+							jit_dispatch[k].table_idx = 0; jit_dispatch[k].pc = 0;
+							jit_dispatch_hash[k] = 0; jit_dispatch[k].sz = 0;
 						}
 					}
 				}
@@ -5348,7 +5535,10 @@ static double wasm_prof_exec_sample_ms() { return 0; }
 static int wasm_prof_exec_samples() { return 0; }
 static int wasm_prof_exec_count() { return 0; }
 
-static int c_dispatch_loop(u32, u32) { return 0; }
+extern "C" __attribute__((noinline)) int c_dispatch_loop(u32, u32) { return 0; }
+extern "C" __attribute__((noinline)) int c_dispatch_smc_slow(u32, u32, u16, u32) { return 1; }
+extern "C" __attribute__((noinline)) int c_dispatch_until_sched(u32, u32) { return 0; }
+extern "C" __attribute__((noinline)) int c_run_fast_timeslices(u32, u32) { return 0; }
 static int clean_dispatch_loop(u32, u32) { return 0; }
 #endif
 
@@ -6881,10 +7071,10 @@ static void fly_region_pipeline_tick()
 											mem[mi]->sh4_code_size, (u32)ridx, mi);
 #else
 										u32 mk = (mem[mi]->vaddr >> 1) & JIT_TABLE_MASK;
-										if (jit_dispatch_pc[mk] == mem[mi]->vaddr) {
-											jit_dispatch_table[mk] = 0; jit_dispatch_pc[mk] = 0;
-											jit_dispatch_hash[mk] = 0; jit_dispatch_sz[mk] = 0;
-											jit_dispatch_arg[mk] = 0;
+										if (jit_dispatch[mk].pc == mem[mi]->vaddr) {
+											jit_dispatch[mk].table_idx = 0; jit_dispatch[mk].pc = 0;
+											jit_dispatch_hash[mk] = 0; jit_dispatch[mk].sz = 0;
+											jit_dispatch[mk].arg = 0;
 										}
 #endif
 									}
@@ -7566,9 +7756,9 @@ public:
 				}
 #endif
 				u32 ck = (v >> 1) & JIT_TABLE_MASK;
-				if (jit_dispatch_pc[ck] == v) {
-					jit_dispatch_table[ck] = 0; jit_dispatch_pc[ck] = 0;
-					jit_dispatch_hash[ck] = 0; jit_dispatch_sz[ck] = 0;
+				if (jit_dispatch[ck].pc == v) {
+					jit_dispatch[ck].table_idx = 0; jit_dispatch[ck].pc = 0;
+					jit_dispatch_hash[ck] = 0; jit_dispatch[ck].sz = 0;
 				}
 			}
 		}
@@ -7637,6 +7827,10 @@ public:
 		double compile_ms_start = wasm_prof_compile_ms();
 #endif
 
+#if !FORCE_CPP_DISPATCH && !LOCKSTEP_DIFF_BUILD && defined(JIT_PROD_BUILD)
+		g_fast_ts_stats = {};
+#endif
+
 		do {
 			try {
 #ifndef JIT_PROD_BUILD
@@ -7695,8 +7889,8 @@ public:
 								u32 phys = pc & 0x1FFFFFFF;
 								if ((phys >> 26) == 3) {
 									u32 key = (pc >> 1) & JIT_TABLE_MASK;
-									u16 sz = jit_dispatch_sz[key];
-									if (sz > 0 && jit_dispatch_pc[key] == pc) {
+									u16 sz = jit_dispatch[key].sz & 0x7FFF;
+									if (sz > 0 && jit_dispatch[key].pc == pc) {
 										u32 h = hashRamBlock(pc, sz);
 										if (h != jit_dispatch_hash[key]) {
 											static u32 hsmc = 0;
@@ -7706,8 +7900,8 @@ public:
 													' sz=' + $4 + ' (evict+recompile, matching mode 6 SMC)'); },
 													hsmc, pc, jit_dispatch_hash[key], h, sz); }
 											// Evict so the find below misses → recompiles from live RAM.
-											jit_dispatch_table[key] = 0; jit_dispatch_pc[key] = 0;
-											jit_dispatch_hash[key] = 0; jit_dispatch_sz[key] = 0;
+											jit_dispatch[key].table_idx = 0; jit_dispatch[key].pc = 0;
+											jit_dispatch_hash[key] = 0; jit_dispatch[key].sz = 0;
 											auto se = blockByVaddr.find(pc);
 											if (se != blockByVaddr.end()) blockByVaddr.erase(se);
 											wasm_remove_block(pc);
@@ -7997,6 +8191,13 @@ public:
 					// binary-compares. See harness above clean_dispatch_loop.
 					lockstep_begin();
 #endif
+#if !LOCKSTEP_DIFF_BUILD && defined(JIT_PROD_BUILD)
+					for (;;) {
+						if (c_run_fast_timeslices(ctx_ptr, ram_ptr) == 0) {
+							break;  // CpuRunning became false inside c_run_fast_timeslices
+						}
+						// Returned 1: g_dispatch_result == 1 (block miss or collision)
+#else
 					while (sh4ctx->cycle_counter > 0) {
 #ifndef JIT_PROD_BUILD
 						// Capture memory at watched address BEFORE c_dispatch_loop
@@ -8008,6 +8209,7 @@ public:
 						blockExecs += nblocks;
 						g_wasm_block_count += nblocks;
 						if (nblocks == 0) dispatch_zero_blocks++;
+#endif
 
 #ifndef JIT_PROD_BUILD
 						u32 ml_post_dispatch_target = *(u32*)&mem_b[0x0C0D9324 & RAM_MASK];
@@ -8065,9 +8267,9 @@ public:
 											#endif
 											g_block_smc.erase(miss_pc);
 											u32 k = (miss_pc >> 1) & JIT_TABLE_MASK;
-											if (jit_dispatch_pc[k] == miss_pc) {
-												jit_dispatch_table[k] = 0; jit_dispatch_pc[k] = 0;
-												jit_dispatch_hash[k] = 0; jit_dispatch_sz[k] = 0;
+											if (jit_dispatch[k].pc == miss_pc) {
+												jit_dispatch[k].table_idx = 0; jit_dispatch[k].pc = 0;
+												jit_dispatch_hash[k] = 0; jit_dispatch[k].sz = 0;
 											}
 #ifndef JIT_PROD_BUILD
 											static u32 misssmc = 0;
@@ -8422,17 +8624,22 @@ public:
 					prof_emulation_ms += (emu_t1 - emu_t0);
 #endif
 
-					sh4ctx->cycle_counter += SH4_TIMESLICE;
-					timeslices++;
+#if !FORCE_CPP_DISPATCH && !LOCKSTEP_DIFF_BUILD && defined(JIT_PROD_BUILD)
+					if (g_use_clean_dispatch)
+#endif
+					{
+						sh4ctx->cycle_counter += SH4_TIMESLICE;
+						timeslices++;
 
 #ifndef JIT_PROD_BUILD
-					double sys_t0 = emscripten_get_now();
+						double sys_t0 = emscripten_get_now();
 #endif
-					UpdateSystem_INTC();
+						UpdateSystem_INTC();
 #ifndef JIT_PROD_BUILD
-					double sys_t1 = emscripten_get_now();
-					prof_system_ms += (sys_t1 - sys_t0);
+						double sys_t1 = emscripten_get_now();
+						prof_system_ms += (sys_t1 - sys_t0);
 #endif
+					}
 					// TIMESLICE_END removed: fires 50k/sec in per-slice position
 					// and duplicates FRAME_END's aggregate (blockExecs/interpExecs/
 					// timeslices). Re-add as a sampled event if intra-frame detail
@@ -8459,15 +8666,15 @@ public:
 					}
 #endif
 					// Evict from dispatch table
-					jit_dispatch_table[trap_key] = 0;
-					jit_dispatch_pc[trap_key] = 0;
+					jit_dispatch[trap_key].table_idx = 0;
+					jit_dispatch[trap_key].pc = 0;
 					// Evict from block maps
 					auto it = blockByVaddr.find(trap_pc);
 					if (it != blockByVaddr.end()) {
 						blockByVaddr.erase(it);
 					}
 					jit_dispatch_hash[trap_key] = 0;
-					jit_dispatch_sz[trap_key] = 0;
+					jit_dispatch[trap_key].sz = 0;
 					// Interpret one instruction to advance past the trap.
 					// OpPtr can throw SH4ThrownException (e.g., illegal
 					// instruction at a garbage PC after a trap cascade).
@@ -8491,6 +8698,14 @@ public:
 #endif
 			}
 		} while (sh4ctx->CpuRunning);
+
+#if !FORCE_CPP_DISPATCH && !LOCKSTEP_DIFF_BUILD && defined(JIT_PROD_BUILD)
+		blockExecs += g_fast_ts_stats.blocks;
+		timeslices += g_fast_ts_stats.timeslices;
+		exit_ts_total += g_fast_ts_stats.exit_ts;
+		exit_int_total += g_fast_ts_stats.exit_int;
+		dispatch_zero_blocks += g_fast_ts_stats.zero_blocks;
+#endif
 
 		// Per-frame dispatch stats — critical for distinguishing hash-collision
 		// thrash (miss_had_block high) from cold compile (compilesThisFrame high).
@@ -8754,10 +8969,10 @@ public:
 						for (const ChainMemberFp& fm : fr.members) {
 							fly_pump_total++;
 							u32 fk = (fm.pc >> 1) & JIT_TABLE_MASK;
-							if (jit_dispatch_pc[fk] == fm.pc) {
-								jit_dispatch_table[fk] = 0; jit_dispatch_pc[fk] = 0;
-								jit_dispatch_hash[fk] = 0; jit_dispatch_sz[fk] = 0;
-								jit_dispatch_arg[fk] = 0;
+							if (jit_dispatch[fk].pc == fm.pc) {
+								jit_dispatch[fk].table_idx = 0; jit_dispatch[fk].pc = 0;
+								jit_dispatch_hash[fk] = 0; jit_dispatch[fk].sz = 0;
+								jit_dispatch[fk].arg = 0;
 								fly_pump_cleared++;
 							}
 						}
@@ -8914,10 +9129,8 @@ public:
 		u32 trigger_pc = sh4ctx ? sh4ctx->pc : 0;
 		FLY_EVT(FLY_EVT_CACHE_RESET, reset_counter, blocks_evicted, compiledCount, trigger_pc);
 		wasm_clear_cache();
-		memset(jit_dispatch_table, 0, sizeof(jit_dispatch_table));
-		memset(jit_dispatch_pc, 0, sizeof(jit_dispatch_pc));
+		memset(jit_dispatch, 0, sizeof(jit_dispatch));
 		memset(jit_dispatch_hash, 0, sizeof(jit_dispatch_hash));
-		memset(jit_dispatch_sz, 0, sizeof(jit_dispatch_sz));
 		g_batch_blocks.clear();     // queued ptrs die with the block map
 		g_batch_pending.clear();
 		blockByVaddr.clear();
@@ -8944,7 +9157,6 @@ public:
 		g_region_member_of.clear();
 		g_region_dyn_miss = 0xFFFFFFFFu;
 		fly_region_watch_rebuild();   // registry must not point at freed cells
-		memset(jit_dispatch_arg, 0, sizeof(jit_dispatch_arg));
 		g_cs_done.clear();
 #if FLY_REGION_SHADOW
 		g_rs_done.clear();

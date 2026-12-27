@@ -1,0 +1,565 @@
+--- a/core/hw/aica/aica.cpp
++++ b/core/hw/aica/aica.cpp
+@@ -88,15 +88,27 @@
+ int aica_schid = -1;
+ constexpr int AICA_TICK = 4535;		// 44.1 KHz
+ 
++#ifdef __EMSCRIPTEN__
++extern "C" void fly_sgc_refill_cdda_if_needed();
++extern "C" __attribute__((noinline)) void fly_aica_step_fast()
++{
++	arm::run(1);
++}
++#endif
++
+ static int AicaUpdate(int tag, int cycles, int jitter, void *arg)
+ {
+-#ifdef __EMSCRIPTEN__
++#if defined(__EMSCRIPTEN__) && !FLY_RELEASE_BUILD
+ 	// Render-phase timer [5]: ARM7 interpreter slice (fires at 44.1kHz —
+ 	// get_now pairs add ~1-2% skew; diagnostic-grade, not verdict-grade).
+ 	using ::g_fly_rp;
+ 	double fly_t0 = emscripten_get_now();
+-	arm::run(1);
++	fly_sgc_refill_cdda_if_needed();
++	fly_aica_step_fast();
+ 	g_fly_rp[5] += emscripten_get_now() - fly_t0;
++#elif defined(__EMSCRIPTEN__)
++	fly_sgc_refill_cdda_if_needed();
++	fly_aica_step_fast();
+ #else
+ 	arm::run(1);
+ #endif
+@@ -108,7 +108,7 @@
+ 
+ void timeStep()
+ {
+-#ifdef __EMSCRIPTEN__
++#if defined(__EMSCRIPTEN__) && !FLY_RELEASE_BUILD
+ 	using ::g_fly_rp;
+ 	double fly_t0 = emscripten_get_now();
+ #endif
+@@ -122,7 +122,7 @@
+ 	//Make sure sh4/arm interrupt system is up to date
+ 	update_arm_interrupts();
+ 	UpdateSh4Ints();
+-#ifdef __EMSCRIPTEN__
++#if defined(__EMSCRIPTEN__) && !FLY_RELEASE_BUILD
+ 	g_fly_rp[5] += emscripten_get_now() - fly_t0;
+ #endif
+ }
+--- a/core/hw/arm7/arm7.cpp
++++ b/core/hw/arm7/arm7.cpp
+@@ -57,7 +57,11 @@
+ 
+ #if FEAT_AREC == DYNAREC_NONE
+ 
++#ifdef __EMSCRIPTEN__
++extern "C" __attribute__((noinline)) void fly_arm_run_interp(u32 CycleCount)
++#else
+ static void runInterpreter(u32 CycleCount)
++#endif
+ {
+ 	if (!Arm7Enabled)
+ 		return;
+@@ -83,7 +87,11 @@
+ {
+ 	for (u32 i = 0; i < samples; i++)
+ 	{
++#ifdef __EMSCRIPTEN__
++		fly_arm_run_interp(ARM_CYCLES_PER_SAMPLE);
++#else
+ 		runInterpreter(ARM_CYCLES_PER_SAMPLE);
++#endif
+ 		timeStep();
+ 	}
+ }
+--- a/core/hw/aica/sgc_if.cpp
++++ b/core/hw/aica/sgc_if.cpp
+@@ -1556,21 +1556,43 @@
+ static s16 cdda_sector[CDDA_SIZE];
+ static u32 cdda_index = CDDA_SIZE;
+ 
++#ifdef __EMSCRIPTEN__
++extern "C" void fly_sgc_refill_cdda_if_needed()
++{
++	if (cdda_index >= CDDA_SIZE)
++	{
++		cdda_index = 0;
++		libCore_CDDA_Sector(cdda_sector);
++	}
++}
++
++extern "C" __attribute__((noinline)) void fly_sgc_step_all(SampleType *mixl, SampleType *mixr)
++{
++	ChannelEx::StepAll(*mixl, *mixr);
++}
++#endif
++
+ void AICA_Sample()
+ {
+ 	SampleType mixl,mixr;
+ 	mixl = 0;
+ 	mixr = 0;
+ 	memset(dsp::state.MIXS, 0, sizeof(dsp::state.MIXS));
+ 
++#ifdef __EMSCRIPTEN__
++	fly_sgc_step_all(&mixl, &mixr);
++#else
+ 	ChannelEx::StepAll(mixl,mixr);
++#endif
+ 	
+ 	//OK , generated all Channels  , now DSP/ect + final mix ;p
+ 	//CDDA EXTS input
+ 	
++#ifndef __EMSCRIPTEN__
+ 	if (cdda_index >= CDDA_SIZE)
+ 	{
+ 		cdda_index = 0;
+ 		libCore_CDDA_Sector(cdda_sector);
+ 	}
++#endif
+ 	s32 EXTS0L = cdda_sector[cdda_index];
+--- a/core/hw/aica/dsp.cpp
++++ b/core/hw/aica/dsp.cpp
+@@ -26,14 +26,20 @@
+ {
+ 	int sign = (val >> 23) & 0x1;
+ 	u32 temp = (val ^ (val << 1)) & 0xFFFFFF;
++#if defined(__GNUC__) || defined(__clang__)
++	int exponent = temp ? (__builtin_clz(temp) - 8) : 12;
++	if (exponent > 12)
++		exponent = 12;
++#else
+ 	int exponent = 0;
+ 	for (int k = 0; k < 12; k++)
+ 	{
+ 		if (temp & 0x800000)
+ 			break;
+ 		temp <<= 1;
+ 		exponent += 1;
+ 	}
++#endif
+ 	if (exponent < 12)
+ 		val <<= exponent;
+ 	else
+@@ -98,8 +105,10 @@
+ void recTerm() {
+ }
+ 
++#ifndef __EMSCRIPTEN__
+ void recompile() {
+ }
++#endif
+ #endif
+ 
+ void init()
+@@ -129,7 +138,11 @@
+ 	recTerm();
+ }
+ 
++#ifdef __EMSCRIPTEN__
++extern "C" __attribute__((noinline)) void fly_dsp_step()
++#else
+ void step()
++#endif
+ {
+ 	if (state.dirty)
+ 	{
+@@ -148,5 +161,8 @@
+ 		return;
+ 	runStep();
+ }
++#ifdef __EMSCRIPTEN__
++void step() { fly_dsp_step(); }
++#endif
+ 
+ } // namespace aica::dsp
+--- a/core/hw/aica/dsp_interp.cpp
++++ b/core/hw/aica/dsp_interp.cpp
+@@ -18,6 +18,244 @@
+ namespace dsp
+ {
+ 
++#ifdef __EMSCRIPTEN__
++namespace
++{
++constexpr u16 DSP_F_TWT   = 1 << 0;
++constexpr u16 DSP_F_XSEL  = 1 << 1;
++constexpr u16 DSP_F_IWT   = 1 << 2;
++constexpr u16 DSP_F_EWT   = 1 << 3;
++constexpr u16 DSP_F_ADRL  = 1 << 4;
++constexpr u16 DSP_F_FRCL  = 1 << 5;
++constexpr u16 DSP_F_YRL   = 1 << 6;
++constexpr u16 DSP_F_NEGB  = 1 << 7;
++constexpr u16 DSP_F_ZERO  = 1 << 8;
++constexpr u16 DSP_F_BSEL  = 1 << 9;
++constexpr u16 DSP_F_MRD   = 1 << 10;
++constexpr u16 DSP_F_MWT   = 1 << 11;
++constexpr u16 DSP_F_TABLE = 1 << 12;
++constexpr u16 DSP_F_ADREB = 1 << 13;
++constexpr u16 DSP_F_NXADR = 1 << 14;
++constexpr u16 DSP_F_EMPTY = 1 << 15;
++
++struct DecodedStep
++{
++	u16 flags;
++	u8 step;
++	u8 TRA;
++	u8 TWA;
++	u8 YSEL;
++	u8 IRA;
++	u8 IWA;
++	u8 EWA;
++	u8 SHIFT;
++	u8 MASA;
++};
++
++DecodedStep s_steps[128];
++int s_step_count = 0;
++
++static inline u16 packFast(s32 val)
++{
++	int sign = (val >> 23) & 0x1;
++	u32 temp = (val ^ (val << 1)) & 0xFFFFFF;
++	int exponent = temp ? (__builtin_clz(temp) - 8) : 12;
++	if (exponent > 12)
++		exponent = 12;
++	if (exponent < 12)
++		val <<= exponent;
++	else
++		val <<= 11;
++	val = (val >> 11) & 0x7FF;
++	val |= sign << 15;
++	val |= exponent << 11;
++	return (u16)val;
++}
++
++static inline s32 unpackFast(u16 val)
++{
++	int sign = (val >> 15) & 0x1;
++	int exponent = (val >> 11) & 0xF;
++	int mantissa = val & 0x7FF;
++	s32 uval = mantissa << 11;
++	uval |= sign << 22;
++	if (exponent > 11)
++		exponent = 11;
++	else
++		uval ^= 1 << 22;
++	uval |= sign << 23;
++	uval <<= 8;
++	uval >>= 8;
++	uval >>= exponent;
++	return uval;
++}
++} // namespace
++
++void recompile()
++{
++	int count = 0;
++	bool had_empty = false;
++	for (int step = 0; step < 128; ++step)
++	{
++		const u32 *IPtr = DSPData->MPRO + step * 4;
++		if (IPtr[0] == 0 && IPtr[1] == 0 && IPtr[2] == 0 && IPtr[3] == 0)
++		{
++			had_empty = true;
++			continue;
++		}
++		DecodedStep &d = s_steps[count++];
++		u16 f = had_empty ? DSP_F_EMPTY : 0;
++		had_empty = false;
++		if (IPtr[0] & 0x100)  f |= DSP_F_TWT;
++		if (IPtr[1] & 0x8000) f |= DSP_F_XSEL;
++		if (IPtr[1] & 0x40)   f |= DSP_F_IWT;
++		if (IPtr[2] & 0x1000) f |= DSP_F_EWT;
++		if (IPtr[2] & 0x80)   f |= DSP_F_ADRL;
++		if (IPtr[2] & 0x40)   f |= DSP_F_FRCL;
++		if (IPtr[2] & 8)      f |= DSP_F_YRL;
++		if (IPtr[2] & 4)      f |= DSP_F_NEGB;
++		if (IPtr[2] & 2)      f |= DSP_F_ZERO;
++		if (IPtr[2] & 1)      f |= DSP_F_BSEL;
++		if (step & 1)
++		{
++			if (IPtr[2] & 0x2000) f |= DSP_F_MRD;
++			if (IPtr[2] & 0x4000) f |= DSP_F_MWT;
++			if (IPtr[2] & 0x8000) f |= DSP_F_TABLE;
++			if (IPtr[3] & 0x100)  f |= DSP_F_ADREB;
++			if (IPtr[3] & 0x80)   f |= DSP_F_NXADR;
++		}
++		d.flags = f;
++		d.step = (u8)step;
++		d.TRA = (u8)((IPtr[0] >> 9) & 0x7F);
++		d.TWA = (u8)((IPtr[0] >> 1) & 0x7F);
++		d.YSEL = (u8)((IPtr[1] >> 13) & 3);
++		d.IRA = (u8)((IPtr[1] >> 7) & 0x3F);
++		d.IWA = (u8)((IPtr[1] >> 1) & 0x1F);
++		d.EWA = (u8)((IPtr[2] >> 8) & 0x0F);
++		d.SHIFT = (u8)((IPtr[2] >> 4) & 3);
++		d.MASA = (u8)((IPtr[3] >> 9) & 0x3F);
++	}
++	s_step_count = count;
++}
++
++void runStep()
++{
++	if (state.stopped)
++		return;
++
++	s32 ACC = 0;
++	s32 SHIFTED = 0;
++	s32 X = 0;
++	s32 Y = 0;
++	s32 B = 0;
++	s32 INPUTS = 0;
++	s32 MEMVAL[4] = {0};
++	s32 FRC_REG = 0;
++	s32 Y_REG = 0;
++	u32 ADRS_REG = 0;
++
++	const u32 mdec = state.MDEC_CT;
++	const u32 rbl = state.RBL;
++	const u32 rbp = state.RBP;
++	const int count = s_step_count;
++
++	for (int idx = 0; idx < count; ++idx)
++	{
++		const DecodedStep &d = s_steps[idx];
++		const u16 f = d.flags;
++		if (f & DSP_F_EMPTY)
++		{
++			X = state.TEMP[mdec & 0x7F];
++			ACC = (s32)((((s64)X * (s64)FRC_REG) >> 12) + X);
++		}
++
++		const u32 ira = d.IRA;
++		if (ira <= 0x1f)
++			INPUTS = state.MEMS[ira];
++		else if (ira <= 0x2F)
++			INPUTS = state.MIXS[ira - 0x20] << 4;
++		else if (ira <= 0x31)
++			INPUTS = DSPData->EXTS[ira - 0x30] << 8;
++		else
++			INPUTS = 0;
++
++		if (f & DSP_F_IWT)
++			state.MEMS[d.IWA] = MEMVAL[d.step & 3];
++
++		if (!(f & DSP_F_ZERO))
++		{
++			B = (f & DSP_F_BSEL) ? ACC : state.TEMP[(d.TRA + mdec) & 0x7F];
++			if (f & DSP_F_NEGB)
++				B = -B;
++		}
++		else
++		{
++			B = 0;
++		}
++
++		X = (f & DSP_F_XSEL) ? INPUTS : state.TEMP[(d.TRA + mdec) & 0x7F];
++
++		switch (d.YSEL)
++		{
++		case 0: Y = FRC_REG; break;
++		case 1: Y = ((s32)(s16)DSPData->COEF[d.step]) >> 3; break;
++		case 2: Y = Y_REG >> 11; break;
++		default: Y = (Y_REG >> 4) & 0x0FFF; break;
++		}
++
++		if (f & DSP_F_YRL)
++			Y_REG = INPUTS;
++
++		const u32 shift = d.SHIFT;
++		SHIFTED = (shift == 0 || shift == 3) ? ACC : (ACC << 1);
++		if (shift < 2)
++		{
++			if (SHIFTED < -0x00800000) SHIFTED = -0x00800000;
++			else if (SHIFTED > 0x007FFFFF) SHIFTED = 0x007FFFFF;
++		}
++
++		ACC = (s32)((((s64)X * (s64)Y) >> 12) + B);
++
++		if (f & DSP_F_TWT)
++			state.TEMP[(d.TWA + mdec) & 0x7F] = SHIFTED;
++
++		if (f & DSP_F_FRCL)
++			FRC_REG = (shift == 3) ? (SHIFTED & 0x0FFF) : (SHIFTED >> 11);
++
++		if (f & (DSP_F_MRD | DSP_F_MWT))
++		{
++			u32 ADDR = DSPData->MADRS[d.MASA];
++			if (f & DSP_F_ADREB)
++				ADDR += ADRS_REG & 0x0FFF;
++			if (f & DSP_F_NXADR)
++				ADDR++;
++			if (!(f & DSP_F_TABLE))
++			{
++				ADDR += mdec;
++				ADDR &= rbl;
++			}
++			else
++				ADDR &= 0xFFFF;
++
++			ADDR = (ADDR << 1) + rbp;
++			if (f & DSP_F_MRD)
++				MEMVAL[(d.step + 2) & 3] = unpackFast(*(u16 *)&aica_ram[ADDR & ARAM_MASK]);
++			if (f & DSP_F_MWT)
++				*(u16 *)&aica_ram[ADDR & ARAM_MASK] = packFast(SHIFTED);
++		}
++
++		if (f & DSP_F_ADRL)
++			ADRS_REG = (shift == 3) ? (SHIFTED >> 12) : (INPUTS >> 16);
++
++		if (f & DSP_F_EWT)
++			DSPData->EFREG[d.EWA] = SHIFTED >> 8;
++	}
++
++	--state.MDEC_CT;
++	if (state.MDEC_CT == 0)
++		state.MDEC_CT = rbl + 1;
++}
++#else
+ void runStep()
+ {
+ 	if (state.stopped)
+@@ -216,6 +435,7 @@
+ 	if (state.MDEC_CT == 0)
+ 		state.MDEC_CT = state.RBL + 1;		// RBL is ring buffer length - 1
+ }
++#endif
+ 
+ } // namespace dsp
+ } // namespace aica
+--- a/core/hw/gdrom/gdromv3.cpp
++++ b/core/hw/gdrom/gdromv3.cpp
+@@ -266,7 +266,9 @@
+ 			
+ 		case gds_readsector_dma:
+ 			dma_buff.clear();
++#ifndef __EMSCRIPTEN__
+  			dma_buff.fill(read_params);
++#endif
+ 			break;
+ 
+ 		case gds_pio_end:
+@@ -1319,10 +1321,17 @@
+ 		DEBUG_LOG(GDROM, "GDROM-DMA start addr %08X len %d fad %x", SB_GDSTAR, SB_GDLEN, read_params.start_sector);
+ 
+ 		int ticks = getGDROMTicks();
++#ifdef __EMSCRIPTEN__
++		// Defer GD-ROM DMA sector reads to sh4_sched_tick (outside SH4 JIT blocks)
++		// so Asyncify range-read suspension never crosses a dynamic WASM block.
++		if (ticks < 1)
++			ticks = 1;
++#else
+ 		if (ticks < SH4_TIMESLICE)
+ 		{
+ 			ticks = GDRomschd(0, 0, 0, nullptr);
+ 		}
++#endif
+ 
+ 		if (ticks)
+ 			sh4_sched_request(gdrom_schid, ticks);
+--- a/core/reios/gdrom_hle.cpp
++++ b/core/reios/gdrom_hle.cpp
+@@ -24,5 +24,8 @@
+ #define debugf(...) DEBUG_LOG(REIOS, __VA_ARGS__)
+ static void readSectors(u32 addr, u32 sector, u32 count, bool virtualAddr);
++#ifdef __EMSCRIPTEN__
++extern "C" void fly_notify_ram_written(u32 dst, u32 size);
++#endif
+ 
+ struct gdrom_hle_state_t
+ {
+@@ -169,6 +172,9 @@
+ 	for (std::size_t i = 0; i < std::size(toc); i++) {
+ 		toc[i] = SWAP32(toc[i]);
+ 	}
++#ifdef __EMSCRIPTEN__
++	fly_notify_ram_written(dest, sizeof(toc));
++#endif
+ 	if (!mmu_enabled())
+ 	{
+ 		u32* pDst = (u32*)GetMemPtr(dest, sizeof(toc));
+@@ -185,6 +191,9 @@
+ static void readSectors(u32 addr, u32 sector, u32 count, bool virtualAddr)
+ {
+ 	gd_hle_state.cur_sector = sector + count - 1;
++#ifdef __EMSCRIPTEN__
++	fly_notify_ram_written(addr, count * 2048);
++#endif
+ 	if (!virtualAddr || !mmu_enabled())
+ 	{
+ 		u8 * pDst = GetMemPtr(addr, 0);
+@@ -291,6 +300,9 @@
+ 	gd_get_subcode(format, gd_hle_state.cur_sector, scd);
+ 	verify(scd[3] == size);
+ 
++#ifdef __EMSCRIPTEN__
++	fly_notify_ram_written(dest, size);
++#endif
+ 	if (!mmu_enabled() && GetMemPtr(dest, size) != NULL)
+ 		memcpy(GetMemPtr(dest, size), scd, size);
+ 	else
+@@ -309,6 +321,9 @@
+ 	u32 size = gd_hle_state.params[1];
+ 
+ 	size = std::min(size, gd_hle_state.multi_read_count);
++#ifdef __EMSCRIPTEN__
++	fly_notify_ram_written(dest, size);
++#endif
+ 	while (size > 0)
+ 	{
+ 		u8 buf[2048];
+--- a/core/reios/reios.cpp
++++ b/core/reios/reios.cpp
+@@ -63,6 +63,9 @@
+ 	}
+ }
+ 
++#ifdef __EMSCRIPTEN__
++extern "C" void fly_notify_ram_written(u32 dst, u32 size);
++#endif
+ static bool reios_locate_bootfile(const char* bootfile)
+ {
+ 	if (disc == nullptr)
+@@ -73,6 +76,9 @@
+ 
+ 	// Load IP.BIN bootstrap
+ 	libGDR_ReadSector(GetMemPtr(0x8c008000, 0), base_fad, 16, 2048);
++#ifdef __EMSCRIPTEN__
++	fly_notify_ram_written(0x8c008000, 16 * 2048);
++#endif
+ 
+ 	IsoFs isofs(disc);
+ 	std::unique_ptr<IsoFs::Directory> root(isofs.getRoot());
+@@ -93,6 +99,9 @@
+ 	if (ip_meta.wince == '1' && !descrambl)
+ 	{
+ 		bootFile->read(GetMemPtr(0x8ce01000, 2048), 2048);
++#ifdef __EMSCRIPTEN__
++		fly_notify_ram_written(0x8ce01000, 2048);
++#endif
+ 		offset = 2048;
+ 		size -= offset;
+ 	}
+@@ -112,6 +121,9 @@
+ 	{
+ 		bootFile->read(dest, size, offset);
+ 	}
++#ifdef __EMSCRIPTEN__
++	fly_notify_ram_written(0x8c010000, size);
++#endif
+ 
+ 	u8 data[24] = {0};
+ 	// system id
+@@ -381,6 +393,9 @@
+ 				p_sh4rcb->cntx.r[0] = 0;
+ 				// Reload part of IP.BIN bootstrap
+ 				libGDR_ReadSector(GetMemPtr(0x8c008100, 0), base_fad, 7, 2048);
++#ifdef __EMSCRIPTEN__
++				fly_notify_ram_written(0x8c008100, 7 * 2048);
++#endif
+ 			}
+ 		}
+ 		break;

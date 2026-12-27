@@ -102,10 +102,10 @@ static void runDispatch(int max_cycles, u32* out_result, int* out_blocks) {
 
 static void clearDispatchSlot(u32 pc) {
     u32 key = (pc >> 1) & JIT_TABLE_MASK;
-    jit_dispatch_table[key] = 0;
-    jit_dispatch_pc[key] = 0;
+    jit_dispatch[key].table_idx = 0;
+    jit_dispatch[key].pc = 0;
     jit_dispatch_hash[key] = 0;
-    jit_dispatch_sz[key] = 0;
+    jit_dispatch[key].sz = 0;
 }
 
 // Fully remove a test block (table entry, map entry, JS cache, heap).
@@ -257,8 +257,8 @@ static int test_smc_first_opcode() {
              && (blocks == 0)                         // block did not run
              && (Sh4cntx.r[1] == 0xDEADCAFE)          // marker intact
              && (g_dispatch_miss_pc == pc)            // correct miss pc
-             && (jit_dispatch_table[key] == 0)        // entry cleared
-             && (jit_dispatch_pc[key] == 0)
+             && (jit_dispatch[key].table_idx == 0)        // entry cleared
+             && (jit_dispatch[key].pc == 0)
              && (jit_dispatch_hash[key] == 0);
 
     if (!pass) {
@@ -269,7 +269,7 @@ static int test_smc_first_opcode() {
             ' tbl=' + $5 + ' pc_slot=0x' + ($6>>>0).toString(16) +
             ' hash=0x' + ($7>>>0).toString(16)); },
             tname, result, blocks, Sh4cntx.r[1], g_dispatch_miss_pc,
-            jit_dispatch_table[key], jit_dispatch_pc[key], jit_dispatch_hash[key]);
+            jit_dispatch[key].table_idx, jit_dispatch[key].pc, jit_dispatch_hash[key]);
     } else {
         DISP_LOG_PASS(tname);
     }
@@ -502,8 +502,8 @@ static int test_stale_entry_after_smc() {
     bool pass = (result == 1)
              && (blocks == 0)
              && (Sh4cntx.r[4] == 0xDEADFACE)
-             && (jit_dispatch_table[key] == 0)
-             && (jit_dispatch_pc[key] == 0);
+             && (jit_dispatch[key].table_idx == 0)
+             && (jit_dispatch[key].pc == 0);
 
     if (!pass) {
         EM_ASM({ console.error('[DISP-TEST] FAIL ' + UTF8ToString($0) +
@@ -511,7 +511,7 @@ static int test_stale_entry_after_smc() {
             ' r4=0x' + ($3>>>0).toString(16) +
             ' tbl=' + $4 + ' pc_slot=0x' + ($5>>>0).toString(16)); },
             tname, result, blocks, Sh4cntx.r[4],
-            jit_dispatch_table[key], jit_dispatch_pc[key]);
+            jit_dispatch[key].table_idx, jit_dispatch[key].pc);
     } else {
         DISP_LOG_PASS(tname);
     }

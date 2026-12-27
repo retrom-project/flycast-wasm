@@ -30,6 +30,7 @@
 #include "hw/sh4/sh4_mem.h"
 #include "hw/sh4/sh4_sched.h"
 #include "oslib/virtmem.h"
+#include "reios/reios.h"
 
 // ============================================================
 // BUILD MODE — single switch (prevents the flag-drift that shipped a
@@ -4781,6 +4782,19 @@ extern "C" __attribute__((noinline)) int c_dispatch_until_sched(u32 ctx_ptr, u32
 // reduces invoke crossings to once per frame (or per miss/exception), while
 // C++ exceptions and WASM traps still unwind cleanly to mainloop's catch blocks
 // and Asyncify still unwinds cleanly through sh4_sched_tick.
+static inline bool fly_try_exec_reios_trap(Sh4Context* sh4ctx, u32 pc) {
+	u32 phys = pc & 0x1FFFFFFFu;
+	if (__builtin_expect((phys == 0 || (phys >= 0x0C001000u && phys <= 0x0C0010F0u))
+		&& ((pc >> 29) == 4u || (pc >> 29) == 5u)
+		&& ReadMem16(pc) == REIOS_OPCODE, 0)) {
+		sh4ctx->pc = pc + 2;
+		sh4ctx->cycle_counter -= 100;
+		reios_trap(sh4ctx, REIOS_OPCODE);
+		return true;
+	}
+	return false;
+}
+
 extern "C" __attribute__((noinline)) int c_run_fast_timeslices(u32 ctx_ptr, u32 ram_ptr) {
 	Sh4Context* sh4ctx = &Sh4cntx;
 	u32 blocks = 0;
@@ -4796,6 +4810,16 @@ extern "C" __attribute__((noinline)) int c_run_fast_timeslices(u32 ctx_ptr, u32 
 			exit_ts += g_dispatch_timeslices;
 			if (nblocks == 0) zero_blk++;
 			if (g_dispatch_result == 1) {
+				// Execute REIOS HLE BIOS traps outside c_dispatch_until_sched and
+				// dynamic WASM JIT blocks so Asyncify range-read suspension in
+				// gdrom_hle / reios_boot unwinds only Asyncify-instrumented frames.
+				if (__builtin_expect(fly_try_exec_reios_trap(sh4ctx, g_dispatch_miss_pc), 0)) {
+					blocks++;
+					if (sh4ctx->interrupt_pend) {
+						UpdateINTC();
+					}
+					continue;
+				}
 				g_fast_ts_stats.blocks += blocks;
 				g_fast_ts_stats.timeslices += ts;
 				g_fast_ts_stats.exit_ts += exit_ts;
@@ -4855,6 +4879,12 @@ static int clean_dispatch_loop(u32 ctx_ptr, u32 ram_base) {
 			break;
 		}
 		u32 pc = ctx.pc;
+		if (__builtin_expect(fly_try_exec_reios_trap(&ctx, pc), 0)) {
+			blocks_run++;
+			if (ctx.interrupt_pend)
+				UpdateINTC();
+			continue;
+		}
 		dispTrace(pc);
 #if FLY_VARIANT_B
 		// VARIANT B: lookup + SMC fingerprint via the HASH-TABLE SLOTS
@@ -8243,6 +8273,13 @@ public:
 #endif
 							exit_miss_total++;
 							u32 miss_pc = g_dispatch_miss_pc;
+							if (__builtin_expect(fly_try_exec_reios_trap(sh4ctx, miss_pc), 0)) {
+								blockExecs++;
+								g_wasm_block_count++;
+								if (sh4ctx->interrupt_pend)
+									UpdateINTC();
+								continue;
+							}
 
 							// ★ MISS-PATH SMC CHECK (2026-06-11): c_dispatch_loop only
 							// checks self-modifying code on table HITS. A block reached

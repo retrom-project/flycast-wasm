@@ -432,7 +432,36 @@
  } // namespace aica
 --- a/core/hw/gdrom/gdromv3.cpp
 +++ b/core/hw/gdrom/gdromv3.cpp
-@@ -266,7 +266,9 @@
+@@ -30,6 +30,9 @@ static PioBuffer pio_buff;
+ static u8 ata_command;
+ cdda_t cdda;
+ 
++#ifdef __EMSCRIPTEN__
++static bool gd_pio_pending = false;
++#endif
+ static gd_states gd_state;
+ static DiscType gd_disk_type;
+ /*
+@@ -246,6 +249,12 @@ static void gd_set_state(gd_states state)
+ 				*/
+ 				GDStatus.BSY=1;
+ 
++#ifdef __EMSCRIPTEN__
++				// Defer GD-ROM PIO sector reads to sh4_sched_tick (outside SH4 JIT blocks)
++				// so Asyncify range-read suspension never crosses a dynamic WASM block.
++				gd_pio_pending = true;
++				sh4_sched_request(gdrom_schid, 1);
++#else
+ 				u32 sector_count = read_params.remaining_sectors;
+ 				gd_states next_state=gds_pio_end;
+ 
+@@ -261,12 +270,15 @@ static void gd_set_state(gd_states state)
+ 				read_params.remaining_sectors -= sector_count;
+ 
+ 				gd_spi_pio_end(nullptr, 0, next_state);
++#endif
+ 			}
+ 			break;
  			
  		case gds_readsector_dma:
  			dma_buff.clear();
@@ -442,7 +471,43 @@
  			break;
  
  		case gds_pio_end:
-@@ -1319,10 +1321,17 @@
+@@ -370,6 +382,9 @@ static void gd_disc_change()
+ 	pio_buff.clear();
+ 	ata_command = 0;
+ 	cdda = { cdda_t::NoInfo, 0 };
++#ifdef __EMSCRIPTEN__
++	gd_pio_pending = false;
++#endif
+ }
+ 
+ //This handles the work of setting up the pio regs/state :)
+@@ -1237,6 +1252,25 @@ static int GDRomschd(int tag, int cycles, int jitter, void *arg)
+ 		SecNumber.Status = GD_STANDBY;
+ 		GDStatus.DSC = 1;
+ 	}
++#ifdef __EMSCRIPTEN__
++	if (gd_pio_pending)
++	{
++		gd_pio_pending = false;
++		u32 sector_count = read_params.remaining_sectors;
++		gd_states next_state = gds_pio_end;
++		const u32 maxSectors = (PioBuffer::Capacity - 1) / read_params.sector_type;
++		if (sector_count > maxSectors) {
++			sector_count = maxSectors;
++			next_state = gds_readsector_pio;
++		}
++		u16 *buffer = pio_buff.fill(sector_count * read_params.sector_type);
++		libGDR_ReadSector((u8*)buffer, read_params.start_sector, sector_count, read_params.sector_type);
++		read_params.start_sector += sector_count;
++		read_params.remaining_sectors -= sector_count;
++		gd_spi_pio_end(nullptr, 0, next_state);
++		return 0;
++	}
++#endif
+ 	if (!(SB_GDST & 1) || !(SB_GDEN & 1) || (dma_buff.isEmpty() && read_params.remaining_sectors == 0))
+ 		return 0;
+ 
+@@ -1319,10 +1353,17 @@ static void GDROM_DmaStart(u32 addr, u32 data)
  		DEBUG_LOG(GDROM, "GDROM-DMA start addr %08X len %d fad %x", SB_GDSTAR, SB_GDLEN, read_params.start_sector);
  
  		int ticks = getGDROMTicks();
@@ -460,6 +525,16 @@
  
  		if (ticks)
  			sh4_sched_request(gdrom_schid, ticks);
+@@ -1466,6 +1507,9 @@ void deserialize(Deserializer& deser)
+ 	deser >> SecNumber;
+ 	deser >> GDStatus;
+ 	deser >> ByteCount;
++#ifdef __EMSCRIPTEN__
++	gd_pio_pending = (gd_state == gds_readsector_pio && pio_buff.isEmpty() && read_params.remaining_sectors > 0);
++#endif
+ }
+ 
+ }
 --- a/core/reios/gdrom_hle.cpp
 +++ b/core/reios/gdrom_hle.cpp
 @@ -24,5 +24,8 @@
@@ -511,6 +586,17 @@
  	while (size > 0)
  	{
  		u8 buf[2048];
+@@ -822,7 +837,9 @@
+ 							status = GD_STAT_PLAY;
+ 						else
+ 							status = GD_STAT_PAUSE;
+-						if (memcmp(ip_meta.disk_type, "GD-ROM", sizeof(ip_meta.disk_type)) == 0)
++						if (memcmp(ip_meta.disk_type, "GD-ROM", sizeof(ip_meta.disk_type)) == 0
++							|| (memcmp(ip_meta.disk_type, "CD-ROM", sizeof(ip_meta.disk_type)) == 0
++								&& memcmp(ip_meta.hardware_id, "SEGA SEGAKATANA ", sizeof(ip_meta.hardware_id)) == 0))
+ 							discType = GdRom;
+ 						break;
+ 					}
 --- a/core/reios/reios.cpp
 +++ b/core/reios/reios.cpp
 @@ -63,6 +63,9 @@

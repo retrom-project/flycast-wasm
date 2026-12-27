@@ -36,6 +36,15 @@ inline int retrom_stdio_close(void *cookie) {
     delete file;
     return 0;
 }
+inline bool retrom_seekable_file_size(const char *path, size_t *out_size) {
+    const int handle = retrom_flycast_range_open(path);
+    if (handle <= 0) return false;
+    const double size = retrom_flycast_range_size(handle);
+    retrom_flycast_range_close(handle);
+    if (size < 0 || size > INT32_MAX) return false;
+    if (out_size) *out_size = static_cast<size_t>(size);
+    return true;
+}
 inline FILE *retrom_open_seekable_file(const char *path) {
     const int handle = retrom_flycast_range_open(path);
     if (handle <= 0) { errno = ENOENT; return nullptr; }

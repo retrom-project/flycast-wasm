@@ -46,6 +46,10 @@ extern "C" int retrom_flycast_range_read(int handle, double offset, unsigned len
 
 int main() {
     for (size_t i = 0; i < source.size(); i++) source[i] = i % 251;
+    size_t probed = 0;
+    assert(retrom_seekable_file_size("disc.cdi", &probed) && probed == source.size());
+    assert(retrom_seekable_file_size("other/disc.cdi", &probed) && probed == second.size());
+    assert(!retrom_seekable_file_size("bios.bin", &probed) && handles.empty());
     FILE *metadata = retrom_open_seekable_file("disc.cdi"), *track = retrom_open_seekable_file("disc.cdi");
     assert(metadata && track && !retrom_open_seekable_file("bios.bin"));
     unsigned char footer[8];

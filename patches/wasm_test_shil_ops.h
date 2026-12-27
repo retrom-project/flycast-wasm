@@ -137,8 +137,8 @@ static void destroySyntheticBlock(RuntimeBlockInfo* block) {
     blockByVaddr.erase(vaddr);
     // Clear dispatch table entry to prevent JIT-TRAP on fake PCs
     u32 key = (vaddr >> 1) & JIT_TABLE_MASK;
-    jit_dispatch_table[key] = 0;
-    jit_dispatch_pc[key] = 0;
+    jit_dispatch[key].table_idx = 0;
+    jit_dispatch[key].pc = 0;
     jit_dispatch_hash[key] = 0;
     // Also remove from WASM cache if it was compiled
 #ifdef __EMSCRIPTEN__

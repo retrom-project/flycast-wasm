@@ -24,3 +24,31 @@
  	if (customStorage().isKnownPath(path))
  		return customStorage().openFile(path, mode);
  	else
+@@ -383,12 +393,25 @@
+ 
+ FileInfo AllStorage::getFileInfo(const std::string& path)
+ {
++#ifdef __EMSCRIPTEN__
++	size_t rangeSize = 0;
++	if (retrom_seekable_file_size(path.c_str(), &rangeSize))
++	{
++		size_t slash = path.find_last_of("/\\");
++		std::string name = slash == std::string::npos ? path : path.substr(slash + 1);
++		return FileInfo(name, path, false, rangeSize, false);
++	}
++#endif
+ 	if (customStorage().isKnownPath(path))
+ 		return customStorage().getFileInfo(path);
+ 	else
+ 		return stdStorage.getFileInfo(path);
+ }
+ 
+ bool AllStorage::exists(const std::string& path)
+ {
++#ifdef __EMSCRIPTEN__
++	if (retrom_seekable_file_size(path.c_str(), nullptr))
++		return true;
++#endif
+ 	if (customStorage().isKnownPath(path))
+ 		return customStorage().exists(path);
+ 	else

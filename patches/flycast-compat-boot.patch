@@ -1,0 +1,57 @@
+--- a/core/reios/reios.h
++++ b/core/reios/reios.h
+@@ -14,6 +14,7 @@
+ void DYNACALL reios_trap(Sh4Context *ctx, u32 op);
+ 
+ void reios_disk_id();
++bool reios_gdrom_bootfile_needs_hle();
+ 
+ struct ip_meta_t
+ {
+--- a/core/reios/reios.cpp
++++ b/core/reios/reios.cpp
+@@ -170,6 +170,33 @@
+ 			ip_meta.release_date, ip_meta.boot_filename, ip_meta.software_company, ip_meta.software_name);
+ }
+ 
++bool reios_gdrom_bootfile_needs_hle()
++{
++	if (disc == nullptr || disc->type != GdRom)
++		return false;
++	std::string bootfile(ip_meta.boot_filename, sizeof(ip_meta.boot_filename));
++	bootfile = trim_trailing_ws(bootfile.c_str());
++	if (bootfile.empty())
++		return false;
++	IsoFs isofs(disc);
++	std::unique_ptr<IsoFs::Directory> root(isofs.getRoot());
++	if (root == nullptr)
++		return false;
++	std::unique_ptr<IsoFs::Entry> bootEntry(root->getEntry(bootfile));
++	if (bootEntry == nullptr || bootEntry->isDirectory())
++		return false;
++	// Retail dc_boot.bin enforces an outer-edge check (boot FAD >= 450000) on
++	// GD-ROM discs and drops to the BIOS menu without loading the binary if the
++	// boot file was rebuilt below FAD 450000. Use HLE BIOS (REIOS) for such discs.
++	if (bootEntry->getStartFAD() < 450000u)
++	{
++		NOTICE_LOG(BOOT, "GD-ROM boot file '%s' starts at FAD %u (< 450000); using HLE BIOS",
++			bootfile.c_str(), bootEntry->getStartFAD());
++		return true;
++	}
++	return false;
++}
++
+ static void reios_sys_system() {
+ 	u32 cmd = p_sh4rcb->cntx.r[7];
+ 
+--- a/core/emulator.cpp
++++ b/core/emulator.cpp
+@@ -596,6 +596,8 @@
+ 					if (gdr::initDrive(settings.content.path))
+ 					{
+ 						loadGameSpecificSettings();
++						if (!config::UseReios && reios_gdrom_bootfile_needs_hle())
++							config::UseReios.override(true);
+ 						if (config::UseReios || !nvmem::loadFiles())
+ 						{
+ 							nvmem::loadHle();

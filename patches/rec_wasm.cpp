@@ -4950,13 +4950,15 @@ static int clean_dispatch_loop(u32 ctx_ptr, u32 ram_base) {
 		}
 		if (it == blockByVaddr.end()) {
 #endif
-			// Couldn't find/compile — interpret one instruction.
-			ctx.pc = pc + 2;
-			u16 rawOp = IReadMem16(pc);
-			if (ctx.sr.FD == 1 && OpDesc[rawOp]->IsFloatingPoint())
-				throw SH4ThrownException(pc, Sh4Ex_FpuDisabled);
-			OpPtr[rawOp](&ctx, rawOp);
-			ctx.cycle_counter -= 1;
+			if (ctx.pc == pc) {
+				// Couldn't find/compile — interpret one instruction.
+				ctx.pc = pc + 2;
+				u16 rawOp = IReadMem16(pc);
+				if (ctx.sr.FD == 1 && OpDesc[rawOp]->IsFloatingPoint())
+					throw SH4ThrownException(pc, Sh4Ex_FpuDisabled);
+				OpPtr[rawOp](&ctx, rawOp);
+				ctx.cycle_counter -= 1;
+			}
 		} else {
 			g_ifb_exception_pending = false;
 			if (wasm_has_block(pc)) {
@@ -5701,7 +5703,11 @@ static void emitBlockFuncBody(WasmModuleBuilder& b, RuntimeBlockInfo* block) {
 	RegCache cache;
 	cache.scanBlock(block);
 
-	// Idle loop detection: blocks that branch back to themselves
+	// Idle loop detection: blocks that branch back to themselves without
+	// writing memory or performing side-effecting system/store-queue ops.
+	// Capping cycle_counter on real work loops (memcpy/memset/TA SQ copy)
+	// inflates their virtual SH4 cycle cost by 10x-45x and causes VBlank/timer
+	// interrupts to fire inside short unmasked critical sections.
 	bool is_idle_loop = false;
 	u32 bcls = BET_GET_CLS(block->BlockType);
 	if (bcls == BET_CLS_Static && block->BlockType != BET_StaticIntr
@@ -5711,6 +5717,15 @@ static void emitBlockFuncBody(WasmModuleBuilder& b, RuntimeBlockInfo* block) {
 	if (bcls == BET_CLS_COND
 		&& (block->BranchBlock == block->vaddr || block->NextBlock == block->vaddr)) {
 		is_idle_loop = true;
+	}
+	if (is_idle_loop) {
+		for (const auto& op : block->oplist) {
+			if (op.op == shop_writem || op.op == shop_pref || op.op == shop_ifb
+				|| op.op == shop_sync_sr || op.op == shop_sync_fpscr || op.op == shop_illegal) {
+				is_idle_loop = false;
+				break;
+			}
+		}
 	}
 #ifndef JIT_PROD_BUILD
 	if (is_idle_loop) prof_idle_loops_detected++;
@@ -8506,9 +8521,10 @@ public:
 									g_fly_shil_ms += emscripten_get_now() - shil_t0;
 									g_fly_shil_count++;
 #endif
-								} else {
+								} else if (sh4ctx->pc == miss_pc) {
 									// Recompile failed AND no cached WASM — interpret one
-									// instruction to stay alive.
+									// instruction to stay alive (skip if Setup already
+									// delivered a synchronous SH4 exception vector).
 									sh4ctx->pc = miss_pc + 2;
 									u16 rawOp = IReadMem16(miss_pc);
 									if (sh4ctx->sr.FD == 1 && OpDesc[rawOp]->IsFloatingPoint())
@@ -8595,8 +8611,9 @@ public:
 										UpdateINTC();
 									blockExecs++;
 									g_wasm_block_count++;
-								} else {
+								} else if (sh4ctx->pc == miss_pc) {
 									// Compilation failed — interpret one instruction
+									// (skip if Setup already delivered an exception).
 									sh4ctx->pc = miss_pc + 2;
 									u16 rawOp = IReadMem16(miss_pc);
 									if (sh4ctx->sr.FD == 1 && OpDesc[rawOp]->IsFloatingPoint())
